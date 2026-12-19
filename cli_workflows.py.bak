@@ -1,0 +1,111 @@
+"""Validate explicit, single-process entries for the installed CLI."""
+
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+DEFAULT_MANIFEST = '{\n  "schema_version": 1,\n  "workflows": {}\n}\n'
+FIELDS = {"python", "target", "cwd", "env_file", "args", "description"}
+
+
+def read_env(path: Path, environment: dict[str, str]) -> None:
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        key = key.strip().removeprefix("export ").strip()
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError(f"Invalid environment assignment in {path}:{number}")
+        value = value.strip()
+        if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+        environment.setdefault(key, value)
+
+
+def read_workflows(root: Path, *, initialize: bool = False) -> dict:
+    path = root / "registry" / "workflows.json"
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("Workflow manifest must be a local file.")
+    if initialize and not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as work:
+            candidate = Path(work) / path.name
+            candidate.write_text(DEFAULT_MANIFEST, encoding="utf-8")
+            try:
+                os.link(candidate, path, follow_symlinks=False)
+            except FileExistsError:
+                pass
+        if path.is_symlink():
+            raise ValueError("Workflow manifest must be a local file.")
+    definition = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(definition, dict)
+        or type(definition.get("schema_version")) is not int
+        or definition["schema_version"] != 1
+        or not isinstance(definition.get("workflows"), dict)
+    ):
+        raise ValueError("Expected schema_version 1 and a workflows object.")
+    return definition["workflows"]
+
+
+def workflow_paths(root: Path, name: str, entry: object) -> dict:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise ValueError("Invalid workflow name.")
+    if name in {"script", "bin"}:
+        raise ValueError("Workflow name is reserved by run.")
+    if not isinstance(entry, dict) or set(entry) - FIELDS:
+        raise ValueError("Expected an object containing supported workflow fields.")
+    if "target" not in entry:
+        raise ValueError("Missing target.")
+    if "description" in entry and not isinstance(entry["description"], str):
+        raise ValueError("description must be a string.")
+    args = entry.get("args", [])
+    if not isinstance(args, list) or any(
+        not isinstance(arg, str) or "\0" in arg for arg in args
+    ):
+        raise ValueError("args must be a list of strings without NUL bytes.")
+    paths = {}
+    for field in ("target", "python", "cwd", "env_file"):
+        if field not in entry:
+            continue
+        value = entry[field]
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise ValueError(f"{field} must be a nonempty path.")
+        path = root / Path(value).expanduser()
+        # Keep the configured interpreter spelling to preserve venv discovery.
+        path = Path(os.path.abspath(path))
+        if field == "cwd":
+            if not path.is_dir():
+                raise ValueError(f"cwd directory unavailable: {path}")
+        elif not path.is_file():
+            raise ValueError(f"{field} file unavailable: {path}")
+        if field == "python" or (field == "target" and "python" not in entry):
+            if not os.access(path, os.X_OK):
+                raise ValueError(f"{field} is not executable: {path}")
+        elif field in {"target", "env_file"} and not os.access(path, os.R_OK):
+            raise ValueError(f"{field} is not readable: {path}")
+        paths[field] = path
+    return paths
+
+
+def dispatch(root: Path, name: str, forwarded: list[str]) -> None:
+    workflows = read_workflows(root, initialize=True)
+    if name not in workflows:
+        raise ValueError(f"Unknown workflow: {name}")
+    entry = workflows[name]
+    paths = workflow_paths(root, name, entry)
+    environment = os.environ.copy()
+    if "env_file" in paths:
+        read_env(paths["env_file"], environment)
+    command = [str(paths["target"]), *entry.get("args", []), *forwarded]
+    if "python" in paths:
+        python = paths["python"]
+        inherited_path = environment.get("PATH", os.defpath)
+        environment["PATH"] = f"{python.parent}{os.pathsep}{inherited_path}"
+        command.insert(0, str(python))
+    if "cwd" in paths:
+        os.chdir(paths["cwd"])
+    os.execvpe(command[0], command, environment)

@@ -1,0 +1,192 @@
+"""Record bounded execution metadata without persisting child output or arguments."""
+
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Thread
+
+READ_LIMIT = 1024 * 1024
+TAIL_LIMIT = 4096
+RULES = {
+    "connection-refused": re.compile(rb"connection refused|errno 111", re.I),
+    "timeout": re.compile(rb"timed?\s*out|timeout", re.I),
+    "missing-runtime": re.compile(
+        rb"file not found|not found|no such file|modulenotfounderror", re.I
+    ),
+    "invalid-arguments": re.compile(rb"unrecognized arguments|invalid option", re.I),
+    "permission-denied": re.compile(rb"permission denied", re.I),
+}
+LABELS = {*RULES, "configuration-error", "nonzero-exit"}
+
+
+def log_paths(root: Path) -> list[Path]:
+    primary = Path(os.environ.get("OFFENSIVE_LOG_DIR") or root / "logs")
+    configured = os.environ.get("OFFENSIVE_RUN_LOG")
+    return list(dict.fromkeys([
+        Path(configured).expanduser() if configured else primary / "offensivectl_runs.jsonl",
+        default_log(root),
+        Path("/var/log/offensive/offensivectl_runs.jsonl"),
+    ]))
+
+
+def default_log(root: Path) -> Path:
+    return root / "logs" / "offensivectl_runs.jsonl"
+
+
+def safe_name(value: object, default: str = "[redacted]") -> str:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+        return value
+    return default
+
+
+def write_record(
+    root: Path, subcommand: str, name: str, kind: str, argc: int,
+    cwd: Path, code: int, duration: float, stdout: set[str], stderr: set[str],
+) -> None:
+    record = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "subcommand": subcommand,
+        "name": safe_name(name),
+        "kind": kind,
+        "argv_or_cmd": {"argument_count": argc},
+        "cwd": str(cwd)[:256],
+        "exit_code": code,
+        "duration_sec": round(duration, 3),
+        "stdout_tail": sorted(stdout),
+        "stderr_tail": sorted(stderr),
+    }
+    data = (json.dumps(record, ensure_ascii=True) + "\n").encode("utf-8")
+    for path in log_paths(root):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(path, flags, 0o600)
+            with os.fdopen(fd, "wb", buffering=0) as output:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                output.write(data)
+                return
+        except (OSError, ValueError):
+            continue
+    print("[!] Could not save execution telemetry.", file=sys.stderr)
+
+
+def pump(pipe, terminal, labels: set[str]) -> None:
+    previous = b""
+    with pipe:
+        while chunk := pipe.read1(TAIL_LIMIT):
+            window = previous + chunk
+            labels.update(name for name, rule in RULES.items() if rule.search(window))
+            previous = window[-128:]
+            try:
+                terminal.write(chunk)
+                terminal.flush()
+            except OSError:
+                continue
+
+
+def stop_group(pid: int, signal_number: signal.Signals) -> None:
+    try:
+        os.killpg(pid, signal_number)
+    except ProcessLookupError:
+        pass
+
+
+def launch(
+    root: Path, subcommand: str, name: str, kind: str, command: list[str],
+    environment: dict[str, str], *, cwd: Path | None = None,
+    timeout: float | None = None,
+) -> int:
+    start = time.monotonic()
+    out: set[str] = set()
+    err: set[str] = set()
+    try:
+        child = subprocess.Popen(
+            command, cwd=cwd, env=environment, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True,
+        )
+    except OSError as error:
+        err.add("missing-runtime" if isinstance(error, FileNotFoundError)
+                else "configuration-error")
+        print(f"offensivectl {subcommand}: could not launch {safe_name(name)}: {error}",
+              file=sys.stderr)
+        code = 1
+    else:
+        assert child.stdout is not None and child.stderr is not None
+        readers = [
+            Thread(target=pump, args=(child.stdout, sys.stdout.buffer, out), daemon=True),
+            Thread(target=pump, args=(child.stderr, sys.stderr.buffer, err), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        try:
+            code = child.wait(timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            timed_out = isinstance(error, subprocess.TimeoutExpired)
+            if timed_out:
+                err.add("timeout")
+            stop_group(child.pid, signal.SIGTERM if timed_out else signal.SIGINT)
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                stop_group(child.pid, signal.SIGKILL)
+                child.wait()
+            code = 124 if timed_out else 130
+        for reader in readers:
+            reader.join(timeout=1)
+        if code < 0:
+            code = 128 - code
+    write_record(root, subcommand, name, kind, len(command) - 1,
+                 cwd or Path.cwd(), code, time.monotonic() - start, out.copy(), err.copy())
+    return code
+
+
+def records(root: Path) -> list[dict]:
+    events = []
+    for path in log_paths(root):
+        try:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path, flags), "rb") as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                start = max(0, info.st_size - READ_LIMIT)
+                source.seek(start)
+                data = source.read(READ_LIMIT)
+        except (OSError, ValueError):
+            continue
+        rows = data.split(b"\n")[bool(start):-1]
+        for row in rows:
+            if len(row) > 4096:
+                continue
+            try:
+                event = json.loads(row)
+                timestamp = datetime.fromisoformat(event["timestamp"])
+                if timestamp.tzinfo is None:
+                    continue
+                code = event["exit_code"]
+                if type(code) is not int or not 0 <= code <= 255:
+                    continue
+                projection = {
+                    "timestamp": timestamp.isoformat(),
+                    "subcommand": safe_name(event.get("subcommand")),
+                    "name": safe_name(event.get("name")),
+                    "exit_code": code,
+                }
+                for stream in ("stdout_tail", "stderr_tail"):
+                    values = event.get(stream)
+                    projection[stream] = (
+                        sorted(item for item in LABELS if item in values)
+                        if isinstance(values, list) else []
+                    )
+                events.append(projection)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                continue
+    return sorted(events, key=lambda event: datetime.fromisoformat(event["timestamp"]))

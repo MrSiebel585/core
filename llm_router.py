@@ -86,7 +86,7 @@ class ModelResult:
 class MultiModelRouter:
     """Explicit model execution with per-model failures and bounded concurrency."""
 
-    def __init__(self, models=None, *, api_url=None, timeout=60, max_workers=2):
+    def __init__(self, models=None, *, api_url=None, timeout=60, max_workers=2, max_response_bytes=1024 * 1024):
         configured = models if models is not None else os.environ.get(
             "OLLAMA_MODELS", os.environ.get("OLLAMA_MODEL", OLLAMA_MODEL)
         ).split(",")
@@ -102,6 +102,9 @@ class MultiModelRouter:
         self.api_url = api_url or OLLAMA_API
         self.timeout = timeout
         self.max_workers = max_workers
+        if not isinstance(max_response_bytes, int) or max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be positive")
+        self.max_response_bytes = max_response_bytes
 
     def generate(self, prompt, model):
         started = time.monotonic()
@@ -110,7 +113,12 @@ class MultiModelRouter:
             req = urllib.request.Request(self.api_url, data=payload,
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                data = json.loads(response.read().decode("utf-8"))
+                raw = response.read(self.max_response_bytes + 1)
+                if len(raw) > self.max_response_bytes:
+                    raise ValueError("model response exceeds size limit")
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("model response must be an object")
             if data.get("error"):
                 raise RuntimeError(str(data["error"]))
             text = data.get("response")

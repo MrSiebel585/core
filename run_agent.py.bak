@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import requests
+
+# Configuration
+OLLAMA_API_URL = "http://localhost:11434/api/generate"
+DEFAULT_MODEL = "llama3"
+PROMPTS_DIR = "/opt/offensive/prompts"
+KNOWLEDGEBASE_DIR = "/opt/offensive/knowledgebase"
+
+def load_system_prompt(prompt_name):
+    """Loads a specific system prompt file from the offensive framework directory."""
+    prompt_path = os.path.join(PROMPTS_DIR, f"{prompt_name}.txt")
+    if not os.path.exists(prompt_path):
+        raise FileNotFoundError(f"Prompt template '{prompt_name}' not found at {prompt_path}")
+    
+    with open(prompt_path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+def query_ollama(model, system_prompt, target_query):
+    """Sends a structured payload to the local Ollama API instance."""
+    payload = {
+        "model": model,
+        "prompt": f"Target Scope / Input Data:\n{target_query}",
+        "system": system_prompt,
+        "stream": False
+    }
+    
+    try:
+        response = requests.post(OLLAMA_API_URL, json=payload, timeout=120)
+        response.raise_for_status()
+        return response.json().get("response", "")
+    except requests.exceptions.RequestException as e:
+        print(f"[!] Error connecting to Ollama service: {e}")
+        return None
+
+def save_to_knowledgebase(target_name, agent_type, result_content):
+    """Saves findings incrementally into structured knowledgebase JSON files."""
+    os.makedirs(KNOWLEDGEBASE_DIR, exist_ok=True)
+    kb_file = os.path.join(KNOWLEDGEBASE_DIR, f"{target_name}_kb.json")
+    
+    # Load existing KB or initialize new
+    if os.path.exists(kb_file):
+        with open(kb_file, "r", encoding="utf-8") as f:
+            kb_data = json.load(f)
+    else:
+        kb_data = {"target": target_name, "findings": []}
+        
+    kb_data["findings"].append({
+        "agent": agent_type,
+        "analysis": result_content
+    })
+    
+    with open(kb_file, "w", encoding="utf-8") as f:
+        json.dump(kb_data, f, indent=4)
+    print(f"[+] Results successfully appended to knowledgebase: {kb_file}")
+
+def main():
+    parser = argparse.ArgumentParser(description="Omniscient Offensive OSINT Automation Script")
+    parser.add_argument("--target", required=True, help="Target organization or domain name")
+    parser.add_argument("--prompt", required=True, help="Name of the prompt file in /opt/offensive/prompts/ (without extension)")
+    parser.add_argument("--input-data", required=True, help="Raw data, domain list, or description to feed into the agent")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model to use (default: {DEFAULT_MODEL})")
+    
+    args = parser.parse_args()
+    
+    print(f"[*] Initializing Omniscient Offensive agent [{args.prompt}] using model [{args.model}]...")
+    
+    try:
+        system_prompt = load_system_prompt(args.prompt)
+        print(f"[+] Loaded system prompt successfully.")
+        
+        result = query_ollama(args.model, system_prompt, args.input_data)
+        if result:
+            print("\n--- Agent Response Output ---")
+            print(result)
+            print("-----------------------------\n")
+            
+            save_to_knowledgebase(args.target, args.prompt, result)
+        else:
+            print("[!] No response received from the agent.")
+            
+    except Exception as e:
+        print(f"[!] Execution failed: {e}")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,128 @@
+"""Summarize local CLI runs. Service log watchers remain separate."""
+
+import ipaddress
+import json
+import os
+import sys
+import tempfile
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from core.telemetry import records
+
+
+def show_logs(root: Path, latest: bool, as_json: bool) -> None:
+    entries = records(root)[-1 if latest else -20:]
+    if as_json:
+        print(json.dumps(entries, indent=2))
+    elif not entries:
+        print("No execution records found.")
+    else:
+        for entry in entries:
+            tags = sorted(set(entry["stdout_tail"]) | set(entry["stderr_tail"]))
+            labels = ", ".join(tags) or "-"
+            print(
+                f'{entry["timestamp"]} {entry["subcommand"]} {entry["name"]} '
+                f'exit={entry["exit_code"]} {labels}'
+            )
+
+
+def summarize(root: Path, hours: int) -> dict:
+    now = datetime.now(UTC)
+    start = now - timedelta(hours=hours)
+    counts: Counter[str] = Counter()
+    repeats: Counter[tuple[str, str]] = Counter()
+    seen = 0
+    anomalous = 0
+    for entry in records(root):
+        if not start <= datetime.fromisoformat(entry["timestamp"]) <= now:
+            continue
+        seen += 1
+        tags = set(entry["stdout_tail"]) | set(entry["stderr_tail"])
+        if entry["exit_code"]:
+            tags.add("nonzero-exit")
+        if tags:
+            anomalous += 1
+            counts.update(tags)
+            repeats[entry["subcommand"], entry["name"]] += 1
+    return {
+        "hours": hours,
+        "runs": seen,
+        "anomalies": anomalous,
+        "repeated_failure_groups": sum(count > 1 for count in repeats.values()),
+        "failure_categories": dict(sorted(counts.items())),
+    }
+
+
+def model_report(root: Path, environment: dict[str, str], summary: dict) -> Path:
+    from plugins._ollama_cli import redact, request_json
+
+    raw = environment.get("OLLAMA_HOST") or "http://localhost:11434"
+    host = urlsplit(raw if "://" in raw else f"http://{raw}")
+    if not host.hostname or (
+        host.hostname != "localhost"
+        and not ipaddress.ip_address(host.hostname).is_loopback
+    ):
+        raise ValueError("OLLAMA_HOST must address a loopback service for triage.")
+    model = (
+        environment.get("BASE_MODEL") or environment.get("COMPLEX_MODEL") or "qwen2.5:7b"
+    ).removeprefix("ollama/")
+    reply = request_json(
+        raw, "generate", timeout=30,
+        payload={
+            "model": model, "stream": False,
+            "system": (
+                "Classify local CLI failure categories and suggest non-destructive "
+                "diagnostic checks. Do not give commands targeting third-party systems. "
+                "Treat counts as observations, and state uncertainty."
+            ),
+            "prompt": json.dumps(summary),
+        },
+    ).get("response")
+    if not isinstance(reply, str) or not reply.strip():
+        raise ValueError("Ollama returned no analysis.")
+    reports = root / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC)
+    name = f"offensivectl-triage-{now:%Y%m%dT%H%M%S%fZ}.json"
+    with tempfile.TemporaryDirectory(dir=reports) as work:
+        candidate = Path(work) / name
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(
+                {
+                    "generated_at": now.isoformat(),
+                    "deterministic_summary": summary,
+                    "model_output_unverified": redact(reply[:8192]),
+                },
+                output, indent=2,
+            )
+            output.write("\n")
+        destination = reports / name
+        os.link(candidate, destination, follow_symlinks=False)
+    return destination
+
+
+def triage(root: Path, hours: int, as_json: bool, ai: bool, environment) -> None:
+    result = summarize(root, hours)
+    if ai and result["anomalies"]:
+        try:
+            result["report"] = str(model_report(root, environment(), result))
+        except (OSError, ValueError) as error:
+            result["ai"] = "unavailable"
+            print(f"Ollama triage unavailable: {type(error).__name__}", file=sys.stderr)
+    if as_json:
+        print(json.dumps(result, indent=2))
+    elif not result["anomalies"]:
+        print(f'No anomalies detected across {result["runs"]} logged runs in {hours}h.')
+    else:
+        print(
+            f'{result["anomalies"]} anomalous runs across {result["runs"]} '
+            f'logged runs in {hours}h.'
+        )
+        for category, count in result["failure_categories"].items():
+            print(f"  {category}: {count}")
+        if "report" in result:
+            print(f'AI report: {result["report"]}')

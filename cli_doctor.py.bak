@@ -1,0 +1,85 @@
+"""Read-only checks for the installed CLI and its local Weaviate service."""
+
+import http.client
+import ipaddress
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from core.cli_workflows import read_env, read_workflows, workflow_paths
+
+
+def weaviate_status(orchestrator: Path) -> str:
+    environment = os.environ.copy()
+    try:
+        if "WCD_URL" not in environment:
+            config = orchestrator / ".env"
+            if config.is_file():
+                read_env(config, environment)
+        url = urlsplit(environment.get("WCD_URL") or "http://localhost:8080")
+        host = url.hostname
+        if not host or url.scheme not in {"http", "https"} or url.username is not None:
+            return "invalid HTTP(S) endpoint"
+        if host != "localhost":
+            try:
+                local = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                local = False
+            if not local:
+                return "skipped (WCD_URL is not a loopback endpoint)"
+        factory = (
+            http.client.HTTPSConnection if url.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        port = url.port
+        connection = factory(host, port, timeout=2)
+        try:
+            connection.request("GET", "/v1/.well-known/ready")
+            status = connection.getresponse().status
+        finally:
+            connection.close()
+        return "ready" if 200 <= status < 300 else f"not ready (HTTP {status})"
+    except ConnectionRefusedError:
+        return "unreachable (connection refused)"
+    except TimeoutError:
+        return "unreachable (timed out)"
+    except OSError as error:
+        return f"unreachable ({type(error).__name__})"
+    except (ValueError, http.client.HTTPException):
+        return "invalid local configuration or HTTP response"
+
+
+def run_doctor(root: Path, orchestrator: Path, installed: Path) -> int:
+    failed = False
+    controller = root / "offensivectl.py"
+    try:
+        if installed.resolve(strict=True) != controller:
+            raise ValueError(f"Expected {installed} to resolve to {controller}.")
+        if not os.access(installed, os.X_OK | os.R_OK):
+            raise ValueError(f"Missing read or execute permission: {installed}")
+        print(f"OK installed entry point: {installed} -> {controller}")
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"FAIL installed entry point: {error}")
+        failed = True
+    try:
+        compile(controller.read_bytes(), str(controller), "exec")
+        print("OK controller syntax")
+    except (OSError, SyntaxError, ValueError) as error:
+        print(f"FAIL controller syntax: {error}")
+        failed = True
+    try:
+        workflows = read_workflows(root)
+        print(f"OK workflow manifest: {len(workflows)} entries")
+    except (OSError, ValueError) as error:
+        print(f"FAIL workflow manifest: {error}")
+        failed = True
+        workflows = {}
+    for name, entry in workflows.items():
+        try:
+            workflow_paths(root, name, entry)
+            print(f"OK workflow {name}")
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"FAIL workflow {name!r}: {error}")
+            failed = True
+    print(f"Weaviate: {weaviate_status(orchestrator)}")
+    return int(failed)

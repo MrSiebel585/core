@@ -1,0 +1,141 @@
+"""Resolve explicitly registered commands to argv without a shell."""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+FIELDS = {
+    "name", "kind", "command", "binary", "args", "output_dir",
+    "cwd", "env_file", "timeout", "category", "description",
+}
+CATEGORIES = {"osint", "dfir", "recon", "ai", "ops", "ui"}
+
+
+def read_commands(registry: Path, *, initialize: bool = False) -> list:
+    path = registry / "commands.json"
+    if path.is_symlink():
+        raise ValueError("Commands registry must be a regular file.")
+    if initialize and not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x", encoding="utf-8") as output:
+                output.write("[]\n")
+        except FileExistsError:
+            pass
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise ValueError("Expected a list of command entries.")
+    return entries
+
+
+def resolve_command(
+    root: Path, entry: object
+) -> tuple[list[str], dict[str, Path], float | None]:
+    if not isinstance(entry, dict) or set(entry) - FIELDS:
+        raise ValueError("Invalid command fields.")
+    name = entry.get("name")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,63}", name):
+        raise ValueError("Invalid command name.")
+    if "category" in entry and entry["category"] not in CATEGORIES:
+        raise ValueError("Invalid category.")
+    if "description" in entry and not isinstance(entry["description"], str):
+        raise ValueError("description must be a string.")
+    kind = entry.get("kind")
+    if kind == "one_liner":
+        raw = entry.get("command")
+        if not isinstance(raw, str) or "binary" in entry:
+            raise ValueError("one_liner requires command text.")
+        lexer = shlex.shlex(raw, posix=True, punctuation_chars="|&;<>\x28\x29")
+        lexer.whitespace_split = True
+        words = list(lexer)
+        if not words or any(
+            re.fullmatch(r"[|&;<>()]+", part) or "\0" in part for part in words
+        ):
+            raise ValueError("Use one command with literal arguments.")
+    elif kind == "apt_tool":
+        binary = entry.get("binary")
+        if (
+            not isinstance(binary, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", binary)
+            or "command" in entry
+        ):
+            raise ValueError("apt_tool requires an installed binary name.")
+        words = [binary]
+    else:
+        raise ValueError("kind must be one_liner or apt_tool.")
+    location = shutil.which(words[0], path="/usr/bin:/usr/sbin:/bin:/sbin")
+    if location is None:
+        raise FileNotFoundError(f"System binary unavailable: {words[0]}")
+    executable = Path(location).resolve()
+    if executable.parent not in {Path("/usr/bin"), Path("/usr/sbin")}:
+        raise ValueError("Expected an installed system executable.")
+    if kind == "apt_tool":
+        query = subprocess.run(
+            ["/usr/bin/dpkg-query", "-S", "--", str(executable)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+        )
+        if query.returncode:
+            raise ValueError(f"No installed Debian package owns {executable.name}.")
+    default_args = entry.get("args", [])
+    if not isinstance(default_args, list) or any(
+        not isinstance(arg, str) or "\0" in arg for arg in default_args
+    ):
+        raise ValueError("args must be a list of strings without NUL bytes.")
+    timeout = entry.get("timeout")
+    if timeout is not None and (
+        type(timeout) not in {int, float} or not 0 < timeout <= 86400
+    ):
+        raise ValueError("timeout must be seconds in the range (0, 86400].")
+    paths = {}
+    for field in ("cwd", "env_file", "output_dir"):
+        if field not in entry:
+            continue
+        value = entry[field]
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise ValueError(f"{field} must be a nonempty path.")
+        path = (root / Path(value).expanduser()).resolve()
+        if field == "env_file" and not path.is_file():
+            raise ValueError(f"env_file unavailable: {path}")
+        if field == "cwd" and not path.is_dir():
+            raise ValueError(f"cwd unavailable: {path}")
+        if field == "output_dir" and path.exists() and not path.is_dir():
+            raise ValueError(f"output_dir is not a directory: {path}")
+        paths[field] = path
+    return [location, *words[1:], *default_args], paths, timeout
+
+
+def is_catalog_entry(entry: object) -> bool:
+    return (
+        isinstance(entry, dict)
+        and set(entry) == {"command", "description"}
+        and all(isinstance(value, str) for value in entry.values())
+    )
+
+
+def dispatch(root: Path, registry: Path, name: str, forwarded: list[str]) -> int:
+    from core.cli_workflows import read_env
+    from core.telemetry import launch
+
+    entries = read_commands(registry, initialize=True)
+    matches = [
+        entry for entry in entries
+        if isinstance(entry, dict) and entry.get("name") == name
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one registered command named {name!r}.")
+    command, paths, timeout = resolve_command(root, matches[0])
+    environment = os.environ.copy()
+    if "env_file" in paths:
+        read_env(paths["env_file"], environment)
+    if "output_dir" in paths:
+        output = paths["output_dir"]
+        output.mkdir(parents=True, exist_ok=True)
+        environment["OFFENSIVE_OUTPUT_DIR"] = str(output)
+    return launch(
+        root, "cmd", name, matches[0]["kind"], [*command, *forwarded],
+        environment, cwd=paths.get("cwd"), timeout=timeout,
+    )
